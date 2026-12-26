@@ -1,0 +1,336 @@
+{
+  "name": "RingFree Outbound & AI Enrichment Pipeline",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "a1000001-0000-4000-8000-000000000001",
+      "name": "When clicking 'Execute workflow'",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        180,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "url": "http://127.0.0.1:8787/api/prospects",
+        "options": {
+          "timeout": 5000
+        }
+      },
+      "id": "a1000001-0000-4000-8000-000000000002",
+      "name": "1. Fetch Target Prospects",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        400,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const prospects = $input.first().json.prospects || [];\nreturn prospects.map((p) => ({ json: p }));"
+      },
+      "id": "a1000001-0000-4000-8000-000000000003",
+      "name": "2. Expand Prospect Items",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        620,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.website_url }}",
+        "options": {
+          "timeout": 5000
+        }
+      },
+      "id": "a1000001-0000-4000-8000-000000000004",
+      "name": "3. Scrape Company Website",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        860,
+        320
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const prospect = $('2. Expand Prospect Items').item.json;\nconst rawHtml = String($input.item.json.data || $input.item.json.body || '');\nconst plainText = rawHtml\n  .replace(/<script[\\s\\S]*?<\\/script>/gi, ' ')\n  .replace(/<style[\\s\\S]*?<\\/style>/gi, ' ')\n  .replace(/<[^>]+>/g, ' ')\n  .replace(/\\s+/g, ' ')\n  .trim();\n\nconst lower = plainText.toLowerCase();\nconst signals = [];\nif (/locations|offices|clinics|centers|hubs/.test(lower)) signals.push('multi_location');\nif (/microsoft teams|microsoft 365/.test(lower)) signals.push('microsoft_teams');\nif (/hiring|careers|coordinator|administrator/.test(lower)) signals.push('hiring_it_ops');\nif (/calls|call queues|dispatch|pbx|routing|reception/.test(lower)) signals.push('high_call_volume');\n\nreturn {\n  json: {\n    ...prospect,\n    detected_signals: signals,\n    page_text: plainText.slice(0, 1800)\n  }\n};"
+      },
+      "id": "a1000001-0000-4000-8000-000000000005",
+      "name": "4. Extract VoIP & Teams Signals",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1120,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://127.0.0.1:8787/api/errors",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ domain: $('2. Expand Prospect Items').item.json.domain, company_name: $('2. Expand Prospect Items').item.json.company_name, stage: 'http_scrape', error_message: $json.error?.message || $json.message || 'Upstream HTTP error during scrape' }) }}",
+        "options": {}
+      },
+      "id": "a1000001-0000-4000-8000-000000000006",
+      "name": "4b. Log Scrape Error",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1120,
+        460
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://127.0.0.1:8787/api/llm/enrich",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "timeout": 20000
+        }
+      },
+      "id": "a1000001-0000-4000-8000-000000000007",
+      "name": "5. Gemini AI Lead Scoring & Opener",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1360,
+        240
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://127.0.0.1:8787/api/errors",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ domain: $('4. Extract VoIP & Teams Signals').item.json.domain, company_name: $('4. Extract VoIP & Teams Signals').item.json.company_name, stage: 'ai_enrichment', error_message: $json.error?.message || 'AI enrichment failed' }) }}",
+        "options": {}
+      },
+      "id": "a1000001-0000-4000-8000-000000000008",
+      "name": "5b. Log AI Error",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1360,
+        460
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const item = $input.item.json;\nconst rawScore = Number(item.icp_fit_score);\nconst score = Number.isFinite(rawScore) ? Math.max(0, Math.min(100, Math.round(rawScore))) : 0;\nconst signals = Array.isArray(item.buying_signals) ? item.buying_signals : [];\nconst opener = typeof item.personalized_opener === 'string' && item.personalized_opener.trim().length > 10\n  ? item.personalized_opener.trim()\n  : `Hi ${(item.contact_name || 'there').split(' ')[0]} — noticed ${item.company_name} is scaling across ${item.state || 'your offices'}. Worth a quick chat on unifying multi-location VoIP and Teams voice?`;\n\nreturn {\n  json: {\n    ...item,\n    icp_fit_score: score,\n    buying_signals: signals,\n    personalized_opener: opener,\n    is_qualified: score >= 70\n  }\n};"
+      },
+      "id": "a1000001-0000-4000-8000-000000000009",
+      "name": "6. Validate JSON & Guardrails",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1600,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond_icp_70",
+              "leftValue": "={{ $json.icp_fit_score }}",
+              "rightValue": 70,
+              "operator": {
+                "type": "number",
+                "operation": "gte"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "a1000001-0000-4000-8000-000000000010",
+      "name": "7. Score >= 70?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1840,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://127.0.0.1:8787/api/crm/webhook",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "a1000001-0000-4000-8000-000000000011",
+      "name": "8a. Sync to CRM & Smartlead",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2080,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://127.0.0.1:8787/api/nurture",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "a1000001-0000-4000-8000-000000000012",
+      "name": "8b. Route to Nurture",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2080,
+        340
+      ]
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "When clicking 'Execute workflow'": {
+      "main": [
+        [
+          {
+            "node": "1. Fetch Target Prospects",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "1. Fetch Target Prospects": {
+      "main": [
+        [
+          {
+            "node": "2. Expand Prospect Items",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "2. Expand Prospect Items": {
+      "main": [
+        [
+          {
+            "node": "3. Scrape Company Website",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "3. Scrape Company Website": {
+      "main": [
+        [
+          {
+            "node": "4. Extract VoIP & Teams Signals",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "4b. Log Scrape Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "4. Extract VoIP & Teams Signals": {
+      "main": [
+        [
+          {
+            "node": "5. Gemini AI Lead Scoring & Opener",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "5. Gemini AI Lead Scoring & Opener": {
+      "main": [
+        [
+          {
+            "node": "6. Validate JSON & Guardrails",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "5b. Log AI Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "6. Validate JSON & Guardrails": {
+      "main": [
+        [
+          {
+            "node": "7. Score >= 70?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "7. Score >= 70?": {
+      "main": [
+        [
+          {
+            "node": "8a. Sync to CRM & Smartlead",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "8b. Route to Nurture",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "versionId": "f1000001-0000-4000-8000-000000000099",
+  "meta": {
+    "templateCredsSetupCompleted": true
+  }
+}
